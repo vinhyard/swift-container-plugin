@@ -13,7 +13,7 @@ jobs:
     macos:
         name: ${{ matrix.code }} on ${{ matrix.os }}
         runs-on: ${{ matrix.os }}
-        timeout-minutes: 90
+        timeout-minutes: 120
         defaults:
             run:
                 shell: bash
@@ -40,6 +40,18 @@ jobs:
             - name: Record the machine
               run: |
                   mkdir -p "$RUNNER_TEMP/results"
+                  cat > "$RUNNER_TEMP/annotate.sh" <<'SH'
+                  # GitHub keeps at most ten annotations of one kind from a step
+                  annotate() {
+                      for name in "$@"; do
+                          log="$RUNNER_TEMP/results/$name.log"
+                          if [ -s "$log" ]; then
+                              body=$(tail -c 3500 "$log" | sed 's/%/%25/g' | awk '{ printf "%s%%0A", $0 }')
+                              echo "::notice title=$name::$body"
+                          fi
+                      done
+                  }
+                  SH
                   { git rev-parse HEAD; sw_vers; uname -m; swift --version; go version; } 2>&1 | tee "$RUNNER_TEMP/results/machine.log"
 
             # macOS runners have no Docker, so build the registry which registry:2 ships
@@ -61,27 +73,97 @@ jobs:
                       kill "$registry_pid"
                       wait "$registry_pid" || true
                   }
+                  # rounds NAME [swift test arguments]
+                  rounds() {
+                      name=$1
+                      shift
+                      out="$RUNNER_TEMP/results"
+                      for i in $(seq 10); do
+                          start_registry "$name-$i"
+                          log="$out/$name-$i.log"
+                          code=0
+                          python3 "$RUNNER_TEMP/limit.py" 900 "$out/$name-stacks.log" \
+                              swift test --skip-build "$@" > "$log" 2>&1 || code=$?
+                          stop_registry
+                          echo "$name round $i: exit $code $(grep 'Test run with' "$log" || true)" | tee -a "$out/rounds.log"
+                          if [ "$code" != 0 ]; then
+                              # Tests which started and never reported a result
+                              sed -n 's/^◇ Test \(.*\) started\.$/\1/p' "$log" | grep -vE '^(run$|case )' | sort > "$out/started"
+                              sed -nE 's/^(✔|✘|➜) Test (.*) (passed|failed|skipped)( after| with|:|\.).*$/\2/p' "$log" \
+                                  | sed -E 's/ with [0-9]+ test cases?$//' | sort > "$out/ended"
+                              comm -23 "$out/started" "$out/ended" > "$out/$name-unfinished.log"
+                              { grep -E '✘|error:|TIMED OUT' "$log" | head -8; echo ...; tail -n 25 "$log" | cut -c1-160; } > "$out/$name-tail.log"
+                              tail -n 12 "$out/registry-$name-$i.log" | cut -c1-260 > "$out/$name-registry.log"
+                              return 1
+                          fi
+                      done
+                  }
                   SH
 
             - name: Build
               run: |
                   swift build --build-tests 2>&1 | tee "$RUNNER_TEMP/results/build.log"
 
-            - name: Run all tests ten times, each with an empty registry
+            # Runs a command under a time limit. A stuck one has its stacks sampled, then is
+            # killed with every process it started, so later steps still run.
+            - name: Prepare the time limit
+              run: |
+                  cat > "$RUNNER_TEMP/limit.py" <<'PY'
+                  import os, signal, subprocess, sys
+
+                  seconds, stacks = int(sys.argv[1]), sys.argv[2]
+                  child = subprocess.Popen(sys.argv[3:], start_new_session=True)
+                  try:
+                      code = child.wait(seconds)
+                      sys.exit(code if code >= 0 else 128 - code)
+                  except subprocess.TimeoutExpired:
+                      listing = subprocess.run(["ps", "-axo", "pid=,pgid=,etime=,time=,comm="],
+                                               capture_output=True, text=True).stdout
+                      group = [row.split(None, 4) for row in listing.splitlines()]
+                      group = [row for row in group if row[1] == str(child.pid)]
+                      with open(stacks, "w") as out:
+                          print("Still running after", seconds, "seconds (pid, elapsed, cpu, name):", file=out)
+                          for pid, _, elapsed, cpu, name in group:
+                              print(pid, elapsed, cpu, os.path.basename(name), file=out)
+                          # Test processes first: they hold the answer, and the annotation is short
+                          group.sort(key=lambda row: not any(n in row[4] for n in ("xctest", "testing", "PackageTests")))
+                          for pid, _, _, _, name in group[:3]:
+                              sample = subprocess.run(["sample", pid, "3"], capture_output=True, text=True).stdout
+                              graph = sample.partition("Call graph:")[2].partition("Binary Images:")[0]
+                              frames = [l for l in graph.splitlines() if "Thread_" in l or "Tests" in l
+                                        or "containertool" in l or "ContainerRegistry" in l or "wait" in l]
+                              print("==", os.path.basename(name), file=out)
+                              out.write("\n".join(l[:160] for l in frames[:25]) + "\n")
+                      os.killpg(child.pid, signal.SIGKILL)
+                      print("TIMED OUT after", seconds, "seconds", flush=True)
+                      sys.exit(124)
+                  PY
+
+            # Stops at the first failing round: one failure with its log says more than ten without
+            - name: Run the mount tests ten times, each with an empty registry
+              if: ${{ !cancelled() && matrix.code == 'change' }}
+              timeout-minutes: 30
               run: |
                   source "$RUNNER_TEMP/registry.sh"
-                  failed=0
-                  for i in $(seq 10); do
-                      start_registry "round-$i"
-                      if swift test > "$RUNNER_TEMP/results/test-$i.log" 2>&1; then result=passed; else result=FAILED; failed=1; fi
-                      echo "Round $i $result: $(grep 'Test run with' "$RUNNER_TEMP/results/test-$i.log")" | tee -a "$RUNNER_TEMP/results/rounds.log"
-                      grep -E '✘|error:' "$RUNNER_TEMP/results/test-$i.log" | head -20 >> "$RUNNER_TEMP/results/failures.log" || true
-                      stop_registry
-                  done
-                  exit $failed
+                  rounds mount-tests --filter 'MountBlobTests|PublishMountTests'
+
+            - name: Run all tests ten times, each with an empty registry
+              if: ${{ !cancelled() }}
+              timeout-minutes: 40
+              run: |
+                  source "$RUNNER_TEMP/registry.sh"
+                  rounds all-tests
+
+            - name: Show the test rounds as annotations
+              if: ${{ always() }}
+              run: |
+                  source "$RUNNER_TEMP/annotate.sh"
+                  annotate rounds mount-tests-unfinished mount-tests-tail mount-tests-stacks \
+                      all-tests-unfinished all-tests-tail all-tests-stacks all-tests-registry
 
             - name: Publish on a base image from another repository
               if: ${{ !cancelled() }}
+              timeout-minutes: 15
               run: |
                   source "$RUNNER_TEMP/registry.sh"
                   start_registry publish
@@ -116,6 +198,7 @@ jobs:
             # it answers with 202, then drops the connection during the upload to that session.
             - name: Publish through a 202 answer and a dropped upload
               if: ${{ !cancelled() && matrix.code == 'change' }}
+              timeout-minutes: 15
               run: |
                   source "$RUNNER_TEMP/registry.sh"
                   source "$RUNNER_TEMP/verify.sh"
@@ -215,17 +298,12 @@ jobs:
                   python3 "$RUNNER_TEMP/check_retry.py" "$RUNNER_TEMP/results/proxy.log" "$RUNNER_TEMP/results/drop.log" \
                       2>&1 | tee "$RUNNER_TEMP/results/retry.log"
 
-            - name: Show the results as annotations
+            - name: Show the other results as annotations
               if: ${{ always() }}
               run: |
-                  cd "$RUNNER_TEMP/results"
-                  grep -E 'error:' build.log 2>/dev/null | head -20 >> failures.log || true
-                  for name in machine rounds publish retry drop proxy failures registry-build; do
-                      if [ -s "$name.log" ]; then
-                          body=$(tail -c 3500 "$name.log" | sed 's/%/%25/g' | awk '{ printf "%s%%0A", $0 }')
-                          echo "::notice title=$name::$body"
-                      fi
-                  done
+                  grep -E 'error:' "$RUNNER_TEMP/results/build.log" 2>/dev/null | head -20 >> "$RUNNER_TEMP/results/failures.log" || true
+                  source "$RUNNER_TEMP/annotate.sh"
+                  annotate machine publish retry drop proxy failures registry-build
 
             - name: Keep the logs
               if: ${{ always() }}
