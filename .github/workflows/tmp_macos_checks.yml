@@ -31,6 +31,11 @@ jobs:
                   persist-credentials: false
                   ref: ${{ matrix.code == 'change' && 'b32304561369507ee92bb1bed37f5221ceb479c5' || '3a43b1b2c364fcb7781d1ad802954bb5a7fb98b3' }}
 
+            - uses: actions/setup-go@v5
+              with:
+                  go-version: '1.25'
+                  cache: false
+
             - name: Record the machine
               run: |
                   mkdir -p "$RUNNER_TEMP/results"
@@ -40,9 +45,9 @@ jobs:
             - name: Build registry 2.8.3
               run: |
                   export GOPATH="$RUNNER_TEMP/go"
-                  src="$GOPATH/src/github.com/distribution/distribution"
+                  src="$GOPATH/src/github.com/docker/distribution"
                   git clone --quiet --depth 1 --branch v2.8.3 https://github.com/distribution/distribution "$src"
-                  (cd "$src" && GO111MODULE=off go build -o "$RUNNER_TEMP/registry" ./cmd/registry)
+                  (cd "$src" && GO111MODULE=off go build -o "$RUNNER_TEMP/registry" ./cmd/registry) 2>&1 | tee "$RUNNER_TEMP/results/registry-build.log"
                   cat > "$RUNNER_TEMP/registry.sh" <<'SH'
                   start_registry() {
                       data=$(mktemp -d)
@@ -69,6 +74,7 @@ jobs:
                       start_registry "round-$i"
                       if swift test > "$RUNNER_TEMP/results/test-$i.log" 2>&1; then result=passed; else result=FAILED; failed=1; fi
                       echo "Round $i $result: $(grep 'Test run with' "$RUNNER_TEMP/results/test-$i.log")" | tee -a "$RUNNER_TEMP/results/rounds.log"
+                      grep -E '✘|error:' "$RUNNER_TEMP/results/test-$i.log" | head -20 >> "$RUNNER_TEMP/results/failures.log" || true
                       stop_registry
                   done
                   exit $failed
@@ -197,12 +203,25 @@ jobs:
                   print("202 session", session, "dropped, then replaced once by", again[0]["path"])
 
                   # The address and its query state are separate questions
-                  address = session.rsplit("/", 1)[1] in retries[0]
-                  print("Retry line names the upload session:", address)
-                  print("Retry line holds its query state:", "_state=" in retries[0])
+                  log = open(sys.argv[2]).read()
+                  address = session.rsplit("/", 1)[1] in log
+                  print("Publish log names the upload session:", address)
+                  print("Publish log holds its query state:", "_state=" in log)
                   PY
                   python3 "$RUNNER_TEMP/check_retry.py" "$RUNNER_TEMP/results/proxy.log" "$RUNNER_TEMP/results/drop.log" \
-                      | tee "$RUNNER_TEMP/results/retry.log"
+                      2>&1 | tee "$RUNNER_TEMP/results/retry.log"
+
+            - name: Show the results as annotations
+              if: ${{ always() }}
+              run: |
+                  cd "$RUNNER_TEMP/results"
+                  grep -E 'error:' build.log 2>/dev/null | head -20 >> failures.log || true
+                  for name in machine rounds publish retry drop proxy failures registry-build; do
+                      if [ -s "$name.log" ]; then
+                          body=$(tail -c 3500 "$name.log" | sed 's/%/%25/g' | awk '{ printf "%s%%0A", $0 }')
+                          echo "::notice title=$name::$body"
+                      fi
+                  done
 
             - name: Keep the logs
               if: ${{ always() }}
