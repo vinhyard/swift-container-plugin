@@ -203,11 +203,14 @@ jobs:
                   assert len(retries) == 1 and digest in retries[0], retries
                   print("202 session", session, "dropped, then replaced once by", again[0]["path"])
 
-                  # The address and its query state are separate questions
+                  # The address and its query state are separate questions, asked of the retry line
+                  # itself.   An error may run over several lines, so the whole log is reported too.
+                  name = session.rsplit("/", 1)[1]
+                  print("Retry line names the upload session:", name in retries[0])
+                  print("Retry line holds its query state:", "_state=" in retries[0])
                   log = open(sys.argv[2]).read()
-                  address = session.rsplit("/", 1)[1] in log
-                  print("Publish log names the upload session:", address)
-                  print("Publish log holds its query state:", "_state=" in log)
+                  print("Anywhere in the publish log, the upload session:", name in log)
+                  print("Anywhere in the publish log, a query state:", "_state=" in log)
                   PY
                   python3 "$RUNNER_TEMP/check_retry.py" "$RUNNER_TEMP/results/proxy.log" "$RUNNER_TEMP/results/drop.log" \
                       2>&1 | tee "$RUNNER_TEMP/results/retry.log"
