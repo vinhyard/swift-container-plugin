@@ -14,6 +14,9 @@ jobs:
         name: ${{ matrix.code }} on ${{ matrix.os }}
         runs-on: ${{ matrix.os }}
         timeout-minutes: 60
+        defaults:
+            run:
+                shell: bash
         strategy:
             fail-fast: false
             matrix:
@@ -56,7 +59,6 @@ jobs:
 
             - name: Build
               run: |
-                  set -o pipefail
                   swift build --build-tests 2>&1 | tee "$RUNNER_TEMP/results/build.log"
 
             - name: Run all tests ten times, each with an empty registry
@@ -100,7 +102,7 @@ jobs:
                   verify 5001 mount_app | tee -a "$RUNNER_TEMP/results/publish.log"
                   if [ "${{ matrix.code }}" = change ]; then
                       grep ': mounted' "$RUNNER_TEMP/results/publish.log"
-                      ! grep fetching "$RUNNER_TEMP/results/publish.log"
+                      if grep fetching "$RUNNER_TEMP/results/publish.log"; then exit 1; fi
                   fi
 
             # A proxy asks the real registry for a plain upload session in place of a mount, which
@@ -111,16 +113,20 @@ jobs:
                   source "$RUNNER_TEMP/registry.sh"
                   source "$RUNNER_TEMP/verify.sh"
                   cat > "$RUNNER_TEMP/proxy.py" <<'PY'
-                  import http.client, http.server, socket, sys
-                  from urllib.parse import urlsplit
+                  import http.client, http.server, json, socket, sys
+                  from urllib.parse import parse_qs, urlsplit
 
                   dropped = []
 
                   class Proxy(http.server.BaseHTTPRequestHandler):
                       protocol_version = "HTTP/1.1"
 
-                      def note(self, text):
-                          print(self.command, urlsplit(self.path).path, text, file=sys.stderr, flush=True)
+                      # One JSON line per request, which the checks below read back
+                      def note(self, status, **more):
+                          url = urlsplit(self.path)
+                          event = {"method": self.command, "path": url.path, "status": status,
+                                   "digest": parse_qs(url.query).get("digest", [None])[0], **more}
+                          print(json.dumps(event), file=sys.stderr, flush=True)
 
                       def forward(self):
                           url = urlsplit(self.path)
@@ -130,7 +136,7 @@ jobs:
                                    and "mount=" in url.query)
                           if self.command == "PUT" and url.path in dropped:
                               self.rfile.read(min(length, 65536))
-                              self.note("connection dropped")
+                              self.note("dropped")
                               self.connection.shutdown(socket.SHUT_RDWR)
                               self.close_connection = True
                               return
@@ -139,9 +145,10 @@ jobs:
                           upstream.request(self.command, url.path if mount else path, body, dict(self.headers))
                           answer = upstream.getresponse()
                           data = answer.read()
+                          opened = urlsplit(answer.getheader("Location") or "").path
                           if mount:
-                              dropped.append(urlsplit(answer.getheader("Location")).path)
-                          self.note(str(answer.status) + (" in place of a mount" if mount else ""))
+                              dropped.append(opened)
+                          self.note(answer.status, opened=opened, mount=mount)
                           self.send_response_only(answer.status)
                           for name, value in answer.getheaders():
                               if name.lower() not in ("transfer-encoding", "connection", "content-length"):
@@ -170,14 +177,32 @@ jobs:
                   swift run containertool --repository localhost:5002/mount_drop app_payload \
                       --from localhost:5002/drop_base:latest 2>&1 | tee "$RUNNER_TEMP/results/drop.log"
                   verify 5002 mount_drop | tee -a "$RUNNER_TEMP/results/drop.log"
-                  grep 'in place of a mount' "$RUNNER_TEMP/results/proxy.log"
-                  grep 'connection dropped' "$RUNNER_TEMP/results/proxy.log"
-                  grep 'upload failed, retrying' "$RUNNER_TEMP/results/drop.log"
-                  if grep 'upload failed, retrying' "$RUNNER_TEMP/results/drop.log" | grep -q '_state='; then
-                      echo "The retry line prints the temporary upload address" | tee "$RUNNER_TEMP/results/address.log"
-                  else
-                      echo "The retry line does not print the temporary upload address" | tee "$RUNNER_TEMP/results/address.log"
-                  fi
+                  cat > "$RUNNER_TEMP/check_retry.py" <<'PY'
+                  import json, sys
+
+                  events = [json.loads(l) for l in open(sys.argv[1]) if l.startswith("{")]
+                  retries = [l for l in open(sys.argv[2]) if "upload failed, retrying" in l]
+
+                  mounts = [e for e in events if e.get("mount")]
+                  assert len(mounts) == 1 and mounts[0]["status"] == 202, mounts
+                  session = mounts[0]["opened"]
+                  drops = [e for e in events if e["status"] == "dropped"]
+                  assert drops and {e["path"] for e in drops} == {session}, drops
+                  digest = drops[0]["digest"]
+                  again = [e for e in events
+                           if e["method"] == "PUT" and e["digest"] == digest and e["path"] != session]
+                  assert len(again) == 1 and again[0]["status"] == 201, again
+                  assert sum(e.get("opened") == again[0]["path"] for e in events) == 1, again
+                  assert len(retries) == 1 and digest in retries[0], retries
+                  print("202 session", session, "dropped, then replaced once by", again[0]["path"])
+
+                  # The address and its query state are separate questions
+                  address = session.rsplit("/", 1)[1] in retries[0]
+                  print("Retry line names the upload session:", address)
+                  print("Retry line holds its query state:", "_state=" in retries[0])
+                  PY
+                  python3 "$RUNNER_TEMP/check_retry.py" "$RUNNER_TEMP/results/proxy.log" "$RUNNER_TEMP/results/drop.log" \
+                      | tee "$RUNNER_TEMP/results/retry.log"
 
             - name: Keep the logs
               if: ${{ always() }}
