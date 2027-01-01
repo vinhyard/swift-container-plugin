@@ -13,7 +13,7 @@ jobs:
     macos:
         name: ${{ matrix.code }} on ${{ matrix.os }}
         runs-on: ${{ matrix.os }}
-        timeout-minutes: 120
+        timeout-minutes: 180
         defaults:
             run:
                 shell: bash
@@ -82,7 +82,7 @@ jobs:
                           start_registry "$name-$i"
                           log="$out/$name-$i.log"
                           code=0
-                          python3 "$RUNNER_TEMP/limit.py" 900 "$out/$name-stacks.log" \
+                          python3 "$RUNNER_TEMP/limit.py" 600 "$out/$name-stacks.log" \
                               swift test --skip-build "$@" > "$log" 2>&1 || code=$?
                           stop_registry
                           echo "$name round $i: exit $code $(grep 'Test run with' "$log" || true)" | tee -a "$out/rounds.log"
@@ -111,30 +111,53 @@ jobs:
                   cat > "$RUNNER_TEMP/limit.py" <<'PY'
                   import os, signal, subprocess, sys
 
+                  def descendants(root):
+                      # Follow parents, not process groups: SwiftPM starts the test runner in a group of its own
+                      listing = subprocess.run(["ps", "-axo", "pid=,ppid=,etime=,time=,comm="],
+                                               capture_output=True, text=True, errors="replace").stdout
+                      rows = [row.split(None, 4) for row in listing.splitlines()]
+                      found, parents = [], [str(root)]
+                      while parents:
+                          parent = parents.pop()
+                          for row in rows:
+                              if row[0] == parent or (row[1] == parent and row not in found):
+                                  if row not in found:
+                                      found.append(row)
+                                      parents.append(row[0])
+                      return found
+
+                  def stack_of(pid):
+                      try:
+                          text = subprocess.run(["sample", pid, "3"], capture_output=True, text=True,
+                                                errors="replace", timeout=60)
+                      except subprocess.TimeoutExpired:
+                          return ["sample did not return"]
+                      graph = text.stdout.partition("Call graph:")[2].partition("Binary Images:")[0]
+                      frames = [l[:160] for l in graph.splitlines() if "Thread_" in l or "Tests" in l
+                                or "containertool" in l or "ContainerRegistry" in l or "wait" in l]
+                      return frames[:25] or ["sample gave nothing: " + text.stderr[:300]]
+
                   seconds, stacks = int(sys.argv[1]), sys.argv[2]
-                  child = subprocess.Popen(sys.argv[3:], start_new_session=True)
+                  child = subprocess.Popen(sys.argv[3:])
                   try:
                       code = child.wait(seconds)
                       sys.exit(code if code >= 0 else 128 - code)
                   except subprocess.TimeoutExpired:
-                      listing = subprocess.run(["ps", "-axo", "pid=,pgid=,etime=,time=,comm="],
-                                               capture_output=True, text=True).stdout
-                      group = [row.split(None, 4) for row in listing.splitlines()]
-                      group = [row for row in group if row[1] == str(child.pid)]
+                      tree = descendants(child.pid)
+                      # Test processes first: they hold the answer, and the annotation is short
+                      tree.sort(key=lambda row: not any(n in row[4] for n in ("xctest", "testing", "PackageTests")))
                       with open(stacks, "w") as out:
-                          print("Still running after", seconds, "seconds (pid, elapsed, cpu, name):", file=out)
-                          for pid, _, elapsed, cpu, name in group:
-                              print(pid, elapsed, cpu, os.path.basename(name), file=out)
-                          # Test processes first: they hold the answer, and the annotation is short
-                          group.sort(key=lambda row: not any(n in row[4] for n in ("xctest", "testing", "PackageTests")))
-                          for pid, _, _, _, name in group[:3]:
-                              sample = subprocess.run(["sample", pid, "3"], capture_output=True, text=True).stdout
-                              graph = sample.partition("Call graph:")[2].partition("Binary Images:")[0]
-                              frames = [l for l in graph.splitlines() if "Thread_" in l or "Tests" in l
-                                        or "containertool" in l or "ContainerRegistry" in l or "wait" in l]
-                              print("==", os.path.basename(name), file=out)
-                              out.write("\n".join(l[:160] for l in frames[:25]) + "\n")
-                      os.killpg(child.pid, signal.SIGKILL)
+                          print("Still running after", seconds, "seconds (pid, parent, elapsed, cpu, name):", file=out)
+                          for pid, parent, elapsed, cpu, name in tree:
+                              print(pid, parent, elapsed, cpu, os.path.basename(name), file=out)
+                          for row in tree[:3]:
+                              print("==", os.path.basename(row[4]), file=out)
+                              print("\n".join(stack_of(row[0])), file=out, flush=True)
+                      for row in tree:
+                          try:
+                              os.kill(int(row[0]), signal.SIGKILL)
+                          except ProcessLookupError:
+                              pass
                       print("TIMED OUT after", seconds, "seconds", flush=True)
                       sys.exit(124)
                   PY
@@ -146,6 +169,14 @@ jobs:
               run: |
                   source "$RUNNER_TEMP/registry.sh"
                   rounds mount-tests --filter 'MountBlobTests|PublishMountTests'
+
+            # These need no registry and no bsdtar, so they give a result even if the others stick
+            - name: Run the unit tests Apple runs, ten times
+              if: ${{ !cancelled() }}
+              timeout-minutes: 30
+              run: |
+                  source "$RUNNER_TEMP/registry.sh"
+                  rounds unit-tests --skip SmokeTests --skip TarInteropTests
 
             - name: Run all tests ten times, each with an empty registry
               if: ${{ !cancelled() }}
@@ -159,7 +190,14 @@ jobs:
               run: |
                   source "$RUNNER_TEMP/annotate.sh"
                   annotate rounds mount-tests-unfinished mount-tests-tail mount-tests-stacks \
-                      all-tests-unfinished all-tests-tail all-tests-stacks all-tests-registry
+                      unit-tests-unfinished unit-tests-tail unit-tests-stacks
+
+            # A second step, because one step shows at most ten
+            - name: Show the full test rounds as annotations
+              if: ${{ always() }}
+              run: |
+                  source "$RUNNER_TEMP/annotate.sh"
+                  annotate all-tests-unfinished all-tests-tail all-tests-stacks all-tests-registry
 
             - name: Publish on a base image from another repository
               if: ${{ !cancelled() }}
