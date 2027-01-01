@@ -1,0 +1,187 @@
+# Temporary: builds and tests the change and unchanged main on macOS.
+name: Temporary macOS checks
+
+permissions:
+    contents: read
+
+on:
+    push:
+        branches:
+            - tmp/check-macos-mount
+
+jobs:
+    macos:
+        name: ${{ matrix.code }} on ${{ matrix.os }}
+        runs-on: ${{ matrix.os }}
+        timeout-minutes: 60
+        strategy:
+            fail-fast: false
+            matrix:
+                os: [macos-15, macos-26]
+                code: [change, main]
+        env:
+            REGISTRY_HOST: localhost
+            REGISTRY_PORT: 5001
+        steps:
+            - uses: actions/checkout@v4
+              with:
+                  persist-credentials: false
+                  ref: ${{ matrix.code == 'change' && 'b32304561369507ee92bb1bed37f5221ceb479c5' || '3a43b1b2c364fcb7781d1ad802954bb5a7fb98b3' }}
+
+            - name: Record the machine
+              run: |
+                  mkdir -p "$RUNNER_TEMP/results"
+                  { git rev-parse HEAD; sw_vers; uname -m; swift --version; go version; } 2>&1 | tee "$RUNNER_TEMP/results/machine.log"
+
+            # macOS runners have no Docker, so build the registry which registry:2 ships
+            - name: Build registry 2.8.3
+              run: |
+                  export GOPATH="$RUNNER_TEMP/go"
+                  src="$GOPATH/src/github.com/distribution/distribution"
+                  git clone --quiet --depth 1 --branch v2.8.3 https://github.com/distribution/distribution "$src"
+                  (cd "$src" && GO111MODULE=off go build -o "$RUNNER_TEMP/registry" ./cmd/registry)
+                  cat > "$RUNNER_TEMP/registry.sh" <<'SH'
+                  start_registry() {
+                      data=$(mktemp -d)
+                      printf 'version: 0.1\nstorage:\n  filesystem:\n    rootdirectory: %s\nhttp:\n  addr: ":5001"\n' "$data" > "$data.yml"
+                      "$RUNNER_TEMP/registry" serve "$data.yml" > "$RUNNER_TEMP/results/registry-$1.log" 2>&1 &
+                      registry_pid=$!
+                      curl --silent --fail --retry 30 --retry-delay 1 --retry-all-errors http://localhost:5001/v2/ > /dev/null
+                  }
+                  stop_registry() {
+                      kill "$registry_pid"
+                      wait "$registry_pid" || true
+                  }
+                  SH
+
+            - name: Build
+              run: |
+                  set -o pipefail
+                  swift build --build-tests 2>&1 | tee "$RUNNER_TEMP/results/build.log"
+
+            - name: Run all tests ten times, each with an empty registry
+              run: |
+                  source "$RUNNER_TEMP/registry.sh"
+                  failed=0
+                  for i in $(seq 10); do
+                      start_registry "round-$i"
+                      if swift test > "$RUNNER_TEMP/results/test-$i.log" 2>&1; then result=passed; else result=FAILED; failed=1; fi
+                      echo "Round $i $result: $(grep 'Test run with' "$RUNNER_TEMP/results/test-$i.log")" | tee -a "$RUNNER_TEMP/results/rounds.log"
+                      stop_registry
+                  done
+                  exit $failed
+
+            - name: Publish on a base image from another repository
+              if: ${{ !cancelled() }}
+              run: |
+                  source "$RUNNER_TEMP/registry.sh"
+                  start_registry publish
+                  trap 'stop_registry' EXIT
+                  cat > "$RUNNER_TEMP/verify.sh" <<'SH'
+                  # Reads every layer of an image back from the registry and checks both files
+                  verify() {
+                      accept='application/vnd.oci.image.index.v1+json'
+                      digest=$(curl -sf -H "Accept: $accept" "http://localhost:$1/v2/$2/manifests/latest" | jq -r '.manifests[0].digest')
+                      out=$(mktemp -d)
+                      for layer in $(curl -sf -H 'Accept: application/vnd.oci.image.manifest.v1+json' "http://localhost:$1/v2/$2/manifests/$digest" | jq -r '.layers[].digest'); do
+                          curl -sf "http://localhost:$1/v2/$2/blobs/$layer" | tar -xzf - -C "$out"
+                      done
+                      cmp base_payload "$out/base_payload"
+                      cmp app_payload "$out/app_payload"
+                      echo "Image $2 holds both files"
+                  }
+                  SH
+                  source "$RUNNER_TEMP/verify.sh"
+                  echo base layer > base_payload
+                  echo application layer > app_payload
+                  swift run containertool --repository localhost:5001/mount_base base_payload --from scratch
+                  swift run containertool --repository localhost:5001/mount_app app_payload \
+                      --from localhost:5001/mount_base:latest 2>&1 | tee "$RUNNER_TEMP/results/publish.log"
+                  verify 5001 mount_app | tee -a "$RUNNER_TEMP/results/publish.log"
+                  if [ "${{ matrix.code }}" = change ]; then
+                      grep ': mounted' "$RUNNER_TEMP/results/publish.log"
+                      ! grep fetching "$RUNNER_TEMP/results/publish.log"
+                  fi
+
+            # A proxy asks the real registry for a plain upload session in place of a mount, which
+            # it answers with 202, then drops the connection during the upload to that session.
+            - name: Publish through a 202 answer and a dropped upload
+              if: ${{ !cancelled() && matrix.code == 'change' }}
+              run: |
+                  source "$RUNNER_TEMP/registry.sh"
+                  source "$RUNNER_TEMP/verify.sh"
+                  cat > "$RUNNER_TEMP/proxy.py" <<'PY'
+                  import http.client, http.server, socket, sys
+                  from urllib.parse import urlsplit
+
+                  dropped = []
+
+                  class Proxy(http.server.BaseHTTPRequestHandler):
+                      protocol_version = "HTTP/1.1"
+
+                      def note(self, text):
+                          print(self.command, urlsplit(self.path).path, text, file=sys.stderr, flush=True)
+
+                      def forward(self):
+                          url = urlsplit(self.path)
+                          path = self.path
+                          length = int(self.headers.get("Content-Length", 0))
+                          mount = (self.command == "POST" and url.path.startswith("/v2/mount_drop/")
+                                   and "mount=" in url.query)
+                          if self.command == "PUT" and url.path in dropped:
+                              self.rfile.read(min(length, 65536))
+                              self.note("connection dropped")
+                              self.connection.shutdown(socket.SHUT_RDWR)
+                              self.close_connection = True
+                              return
+                          body = self.rfile.read(length)
+                          upstream = http.client.HTTPConnection("localhost", 5001)
+                          upstream.request(self.command, url.path if mount else path, body, dict(self.headers))
+                          answer = upstream.getresponse()
+                          data = answer.read()
+                          if mount:
+                              dropped.append(urlsplit(answer.getheader("Location")).path)
+                          self.note(str(answer.status) + (" in place of a mount" if mount else ""))
+                          self.send_response_only(answer.status)
+                          for name, value in answer.getheaders():
+                              if name.lower() not in ("transfer-encoding", "connection", "content-length"):
+                                  self.send_header(name, value)
+                          size = answer.getheader("Content-Length", "0") if self.command == "HEAD" else str(len(data))
+                          self.send_header("Content-Length", size)
+                          self.end_headers()
+                          if self.command != "HEAD":
+                              self.wfile.write(data)
+
+                      do_GET = do_HEAD = do_POST = do_PUT = do_PATCH = forward
+
+                      def log_message(self, *args):
+                          pass
+
+                  http.server.ThreadingHTTPServer(("", 5002), Proxy).serve_forever()
+                  PY
+                  start_registry drop
+                  python3 "$RUNNER_TEMP/proxy.py" 2> "$RUNNER_TEMP/results/proxy.log" &
+                  proxy_pid=$!
+                  trap 'kill $proxy_pid; stop_registry; cat "$RUNNER_TEMP/results/proxy.log"' EXIT
+                  curl --silent --fail --retry 30 --retry-delay 1 --retry-all-errors http://localhost:5002/v2/ > /dev/null
+                  head -c 20000000 /dev/urandom > base_payload
+                  echo application layer > app_payload
+                  swift run containertool --repository localhost:5002/drop_base base_payload --from scratch
+                  swift run containertool --repository localhost:5002/mount_drop app_payload \
+                      --from localhost:5002/drop_base:latest 2>&1 | tee "$RUNNER_TEMP/results/drop.log"
+                  verify 5002 mount_drop | tee -a "$RUNNER_TEMP/results/drop.log"
+                  grep 'in place of a mount' "$RUNNER_TEMP/results/proxy.log"
+                  grep 'connection dropped' "$RUNNER_TEMP/results/proxy.log"
+                  grep 'upload failed, retrying' "$RUNNER_TEMP/results/drop.log"
+                  if grep 'upload failed, retrying' "$RUNNER_TEMP/results/drop.log" | grep -q '_state='; then
+                      echo "The retry line prints the temporary upload address" | tee "$RUNNER_TEMP/results/address.log"
+                  else
+                      echo "The retry line does not print the temporary upload address" | tee "$RUNNER_TEMP/results/address.log"
+                  fi
+
+            - name: Keep the logs
+              if: ${{ always() }}
+              uses: actions/upload-artifact@v4
+              with:
+                  name: macos-${{ matrix.code }}-${{ matrix.os }}
+                  path: ${{ runner.temp }}/results/
