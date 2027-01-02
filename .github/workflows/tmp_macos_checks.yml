@@ -166,6 +166,7 @@ jobs:
                   cache: false
 
             - name: Record the machine
+              id: machine
               run: |
                   mkdir -p "$RUNNER_TEMP/results"
                   printf '%s' "$LIMIT_PY" > "$RUNNER_TEMP/limit.py"
@@ -200,11 +201,14 @@ jobs:
 
             # macOS runners have no Docker, so build the registry which registry:2 ships
             - name: Build registry 2.8.3
+              id: registry
+              if: ${{ !cancelled() && steps.machine.outcome == 'success' }}
               run: |
                   export GOPATH="$RUNNER_TEMP/go"
                   src="$GOPATH/src/github.com/docker/distribution"
-                  git clone --quiet --depth 1 --branch v2.8.3 https://github.com/distribution/distribution "$src"
-                  (cd "$src" && GO111MODULE=off go build -o "$RUNNER_TEMP/registry" ./cmd/registry) 2>&1 | tee "$RUNNER_TEMP/results/registry-build.log"
+                  git clone --quiet --depth 1 --branch v2.8.3 https://github.com/distribution/distribution "$src" \
+                      2>&1 | tee "$RUNNER_TEMP/results/registry-build.log"
+                  (cd "$src" && GO111MODULE=off go build -o "$RUNNER_TEMP/registry" ./cmd/registry) 2>&1 | tee -a "$RUNNER_TEMP/results/registry-build.log"
                   cat > "$RUNNER_TEMP/registry.sh" <<'SH'
                   start_registry() {
                       data=$(mktemp -d)
@@ -218,14 +222,6 @@ jobs:
                       wait "$registry_pid" || true
                   }
                   SH
-
-            - name: Publish on a base image from another repository
-              if: ${{ !cancelled() }}
-              timeout-minutes: 15
-              run: |
-                  source "$RUNNER_TEMP/registry.sh"
-                  start_registry publish
-                  trap 'stop_registry' EXIT
                   cat > "$RUNNER_TEMP/verify.sh" <<'SH'
                   # Reads every layer of an image back from the registry and checks both files
                   verify() {
@@ -240,6 +236,27 @@ jobs:
                       echo "Image $2 holds both files"
                   }
                   SH
+
+            - name: Run the real 202 test on its own
+              if: ${{ !cancelled() && steps.registry.outcome == 'success' && matrix.code == 'change' }}
+              timeout-minutes: 15
+              run: |
+                  source "$RUNNER_TEMP/registry.sh"
+                  start_registry smoke-202
+                  trap 'stop_registry' EXIT
+                  log="$RUNNER_TEMP/results/smoke-202.log"
+                  python3 "$RUNNER_TEMP/limit.py" 600 "$RUNNER_TEMP/results/smoke-202-stacks.log" \
+                      swift test --skip-build --filter 'SmokeTests/testMountMissingBlobUsesOpenedSession' 2>&1 | tee "$log"
+                  # A filter which matches nothing also exits 0
+                  grep -E 'Test run with 1 test.* passed' "$log"
+
+            - name: Publish on a base image from another repository
+              if: ${{ !cancelled() && steps.registry.outcome == 'success' }}
+              timeout-minutes: 15
+              run: |
+                  source "$RUNNER_TEMP/registry.sh"
+                  start_registry publish
+                  trap 'stop_registry' EXIT
                   source "$RUNNER_TEMP/verify.sh"
                   echo base layer > base_payload
                   echo application layer > app_payload
@@ -255,7 +272,7 @@ jobs:
             # A proxy asks the real registry for a plain upload session in place of a mount, which
             # it answers with 202, then drops the connection during the upload to that session.
             - name: Publish through a 202 answer and a dropped upload
-              if: ${{ !cancelled() && matrix.code == 'change' }}
+              if: ${{ !cancelled() && steps.registry.outcome == 'success' && matrix.code == 'change' }}
               timeout-minutes: 15
               run: |
                   source "$RUNNER_TEMP/registry.sh"
@@ -357,7 +374,7 @@ jobs:
                       2>&1 | tee "$RUNNER_TEMP/results/retry.log"
 
             - name: Run all tests, up to ten times, each with an empty registry
-              if: ${{ !cancelled() }}
+              if: ${{ !cancelled() && steps.registry.outcome == 'success' }}
               timeout-minutes: 105
               run: |
                   source "$RUNNER_TEMP/registry.sh"
@@ -381,7 +398,7 @@ jobs:
               run: |
                   grep -E 'error:' "$RUNNER_TEMP/results/build.log" 2>/dev/null | head -20 >> "$RUNNER_TEMP/results/failures.log" || true
                   source "$RUNNER_TEMP/rounds.sh"
-                  annotate machine publish retry drop proxy failures registry-build
+                  annotate machine smoke-202 smoke-202-stacks publish retry drop proxy failures registry-build
 
             - name: Keep the logs
               if: ${{ always() }}
